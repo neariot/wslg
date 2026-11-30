@@ -23,6 +23,7 @@ namespace
 {
     constexpr char c_c2sChannelName[] = "WSL::TextBridge::ClientToServer";
     constexpr char c_s2cChannelName[] = "WSL::TextBridge::ServerToClient";
+    constexpr UINT WM_TEXTBRIDGE_PACKET = WM_APP + 0x531;
 
     struct BridgeConfig
     {
@@ -164,6 +165,10 @@ namespace
     HWND g_railHwnd = nullptr;
     HHOOK g_tsfHook = nullptr;
     HHOOK g_rawKbdHook = nullptr;
+    DWORD g_rawKbdThreadId = 0;
+    std::thread g_rawKbdThread;
+    volatile LONG g_packetDown = 0;
+    bool HandlePacketCharacter(wchar_t ch);
     bool g_tsfActivated = false;
 bool g_ownerAdvised = false;
 ITfDocumentMgr* g_appDocMgr = nullptr;
@@ -2971,6 +2976,15 @@ ITfDocumentMgr* g_appDocMgr = nullptr;
                     PollComposition();
                 }
 
+                if (msg->message == WM_TEXTBRIDGE_PACKET)
+                {
+                    HandlePacketCharacter(static_cast<wchar_t>(msg->wParam));
+                    msg->message = WM_NULL;
+                    msg->wParam = 0;
+                    msg->lParam = 0;
+                    return CallNextHookEx(nullptr, code, wParam, lParam);
+                }
+
                 if (g_cfg.verbose &&
                     (msg->message == WM_KEYDOWN || msg->message == WM_KEYUP ||
                      msg->message == WM_SYSKEYDOWN || msg->message == WM_SYSKEYUP ||
@@ -3135,17 +3149,13 @@ ITfDocumentMgr* g_appDocMgr = nullptr;
         wchar_t className[64] = L"";
         GetClassNameW(foreground, className, 64);
         return wcscmp(className, L"MSCTFIME UI") == 0 &&
-               GetWindowThreadProcessId(foreground, nullptr) == GetCurrentThreadId();
+               GetWindowThreadProcessId(foreground, nullptr) ==
+                   GetWindowThreadProcessId(g_railHwnd, nullptr);
     }
 
     bool
     HandlePacketCharacter(wchar_t ch)
     {
-        if (!RailHasForeground())
-        {
-            return false;
-        }
-
         if (!g_tsfActivated)
         {
             ActivateTsfOnCurrentThread(g_railHwnd);
@@ -3196,19 +3206,49 @@ ITfDocumentMgr* g_appDocMgr = nullptr;
     CALLBACK
     RawKeyboardProc(int code, WPARAM wParam, LPARAM lParam)
     {
-        if (code == HC_ACTION && g_railHwnd)
+        if (code == HC_ACTION)
         {
             const KBDLLHOOKSTRUCT* key =
                 reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-            if (key && key->vkCode == VK_PACKET && RailHasForeground())
+            if (key && g_cfg.verbose)
+            {
+                const HWND foreground = GetForegroundWindow();
+                wchar_t className[64] = L"";
+                if (foreground)
+                {
+                    GetClassNameW(foreground, className, 64);
+                }
+                BridgeLog(L"TextBridge: raw msg=%04x vk=%02x scan=%02x flags=%08x "
+                          L"fg=%p class=%s rail=%p match=%d\n",
+                          static_cast<unsigned>(wParam), key->vkCode,
+                          key->scanCode, key->flags, (void*)foreground, className,
+                          (void*)g_railHwnd, RailHasForeground() ? 1 : 0);
+            }
+
+            if (key && key->vkCode == VK_PACKET)
             {
                 if (key->flags & LLKHF_UP)
                 {
-                    return 1;
+                    if (InterlockedExchange(&g_packetDown, 0) != 0)
+                    {
+                        return 1;
+                    }
                 }
-                if (HandlePacketCharacter(static_cast<wchar_t>(key->scanCode)))
+                else if (g_railHwnd && RailHasForeground() &&
+                         (GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0 &&
+                         (GetAsyncKeyState(VK_MENU) & 0x8000) == 0 &&
+                         (GetAsyncKeyState(VK_LWIN) & 0x8000) == 0 &&
+                         (GetAsyncKeyState(VK_RWIN) & 0x8000) == 0)
                 {
-                    return 1;
+                    const wchar_t ch = static_cast<wchar_t>(key->scanCode);
+                    if (PostMessageW(g_railHwnd, WM_TEXTBRIDGE_PACKET,
+                                     static_cast<WPARAM>(ch), 0))
+                    {
+                        InterlockedExchange(&g_packetDown, 1);
+                        BridgeLog(L"TextBridge: packet queued U+%04x\n",
+                                  static_cast<unsigned>(ch));
+                        return 1;
+                    }
                 }
             }
         }
@@ -3216,12 +3256,9 @@ ITfDocumentMgr* g_appDocMgr = nullptr;
     }
 
     void
-    InstallRawKeyboardHook()
+    RawKeyboardThreadProc()
     {
-        if (g_rawKbdHook)
-        {
-            return;
-        }
+        g_rawKbdThreadId = GetCurrentThreadId();
 
         HMODULE hMod = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -3229,8 +3266,33 @@ ITfDocumentMgr* g_appDocMgr = nullptr;
                            reinterpret_cast<LPCWSTR>(&RawKeyboardProc), &hMod);
         g_rawKbdHook = SetWindowsHookExW(WH_KEYBOARD_LL, RawKeyboardProc,
                                          hMod, 0);
-        BridgeLog(L"TextBridge: raw keyboard hook installed (hook=%p)\n",
-                  (void*)g_rawKbdHook);
+        BridgeLog(L"TextBridge: raw keyboard hook installed on thread %lu "
+                  L"(hook=%p err=%lu)\n",
+                  (unsigned long)g_rawKbdThreadId, (void*)g_rawKbdHook,
+                  GetLastError());
+
+        MSG msg;
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+        {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if (g_rawKbdHook)
+        {
+            UnhookWindowsHookEx(g_rawKbdHook);
+            g_rawKbdHook = nullptr;
+        }
+    }
+
+    void
+    InstallRawKeyboardHook()
+    {
+        if (g_rawKbdThreadId != 0)
+        {
+            return;
+        }
+        g_rawKbdThread = std::thread(RawKeyboardThreadProc);
     }
 
     void
