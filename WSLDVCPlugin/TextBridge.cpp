@@ -3119,9 +3119,29 @@ ITfDocumentMgr* g_appDocMgr = nullptr;
     }
 
     bool
+    RailHasForeground()
+    {
+        const HWND foreground = GetForegroundWindow();
+        if (!g_railHwnd || !foreground)
+        {
+            return false;
+        }
+        if (foreground == g_railHwnd ||
+            GetAncestor(foreground, GA_ROOT) == g_railHwnd)
+        {
+            return true;
+        }
+
+        wchar_t className[64] = L"";
+        GetClassNameW(foreground, className, 64);
+        return wcscmp(className, L"MSCTFIME UI") == 0 &&
+               GetWindowThreadProcessId(foreground, nullptr) == GetCurrentThreadId();
+    }
+
+    bool
     HandlePacketCharacter(wchar_t ch)
     {
-        if (!g_railHwnd || !RailWindowFocused())
+        if (!RailHasForeground())
         {
             return false;
         }
@@ -3180,7 +3200,7 @@ ITfDocumentMgr* g_appDocMgr = nullptr;
         {
             const KBDLLHOOKSTRUCT* key =
                 reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-            if (key && key->vkCode == VK_PACKET && RailWindowFocused())
+            if (key && key->vkCode == VK_PACKET && RailHasForeground())
             {
                 if (key->flags & LLKHF_UP)
                 {
