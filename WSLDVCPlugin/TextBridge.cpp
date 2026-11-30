@@ -163,6 +163,7 @@ namespace
     ITfKeystrokeMgr* g_keystrokeMgr = nullptr;
     HWND g_railHwnd = nullptr;
     HHOOK g_tsfHook = nullptr;
+    HHOOK g_rawKbdHook = nullptr;
     bool g_tsfActivated = false;
 bool g_ownerAdvised = false;
 ITfDocumentMgr* g_appDocMgr = nullptr;
@@ -3091,6 +3092,127 @@ ITfDocumentMgr* g_appDocMgr = nullptr;
         InterlockedExchange(&g_pendingCaret, 0);
     }
 
+    HRESULT
+    FeedTsfKey(UINT vk, UINT scan, bool keyUp)
+    {
+        if (!g_keystrokeMgr)
+        {
+            return E_UNEXPECTED;
+        }
+
+        LPARAM keyLParam = MAKELPARAM(1, scan);
+        if (keyUp)
+        {
+            keyLParam |= 0xC0000000;
+        }
+
+        BOOL eaten = FALSE;
+        HRESULT hr = keyUp ? g_keystrokeMgr->KeyUp(vk, keyLParam, &eaten)
+                          : g_keystrokeMgr->KeyDown(vk, keyLParam, &eaten);
+        if (g_cfg.verbose)
+        {
+            BridgeLog(L"TextBridge: packet %s vk=%02x scan=%02x hr=%x eaten=%d\n",
+                      keyUp ? L"KeyUp" : L"KeyDown", vk, scan, hr,
+                      eaten ? 1 : 0);
+        }
+        return SUCCEEDED(hr) && eaten ? S_OK : S_FALSE;
+    }
+
+    bool
+    HandlePacketCharacter(wchar_t ch)
+    {
+        if (!g_railHwnd || !RailWindowFocused())
+        {
+            return false;
+        }
+
+        if (!g_tsfActivated)
+        {
+            ActivateTsfOnCurrentThread(g_railHwnd);
+        }
+        EnsureImeFocus(L"packet");
+
+        int imeOpen = -1;
+        int imeConv = -1;
+        ReadImeMode(&imeOpen, &imeConv);
+
+        const HKL hkl = GetKeyboardLayout(GetWindowThreadProcessId(g_railHwnd, nullptr));
+        const SHORT translated = VkKeyScanExW(ch, hkl);
+        const UINT vk = static_cast<UINT>(translated) & 0xFF;
+        const UINT shiftState = (static_cast<UINT>(translated) >> 8) & 0xFF;
+
+        if (g_tsfActivated && g_keystrokeMgr && imeOpen == 1 && imeConv == 1 &&
+            translated != -1)
+        {
+            const UINT scan = MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, hkl);
+            const UINT shiftScan = MapVirtualKeyExW(VK_SHIFT, MAPVK_VK_TO_VSC, hkl);
+            const bool needShift = (shiftState & 1) != 0;
+            const bool needCtrl = (shiftState & 2) != 0;
+            const bool needAlt = (shiftState & 4) != 0;
+
+            if (needShift) FeedTsfKey(VK_SHIFT, shiftScan, false);
+            if (needCtrl) FeedTsfKey(VK_CONTROL, MapVirtualKeyExW(VK_CONTROL, MAPVK_VK_TO_VSC, hkl), false);
+            if (needAlt) FeedTsfKey(VK_MENU, MapVirtualKeyExW(VK_MENU, MAPVK_VK_TO_VSC, hkl), false);
+
+            HRESULT keyHr = FeedTsfKey(vk, scan, false);
+            FeedTsfKey(vk, scan, true);
+
+            if (needAlt) FeedTsfKey(VK_MENU, MapVirtualKeyExW(VK_MENU, MAPVK_VK_TO_VSC, hkl), true);
+            if (needCtrl) FeedTsfKey(VK_CONTROL, MapVirtualKeyExW(VK_CONTROL, MAPVK_VK_TO_VSC, hkl), true);
+            if (needShift) FeedTsfKey(VK_SHIFT, shiftScan, true);
+
+            if (keyHr == S_OK)
+            {
+                return true;
+            }
+        }
+
+        SendUpdateText(std::wstring(1, ch));
+        BridgeLog(L"TextBridge: packet direct U+%04x\n", static_cast<unsigned>(ch));
+        return true;
+    }
+
+    LRESULT
+    CALLBACK
+    RawKeyboardProc(int code, WPARAM wParam, LPARAM lParam)
+    {
+        if (code == HC_ACTION && g_railHwnd)
+        {
+            const KBDLLHOOKSTRUCT* key =
+                reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+            if (key && key->vkCode == VK_PACKET && RailWindowFocused())
+            {
+                if (key->flags & LLKHF_UP)
+                {
+                    return 1;
+                }
+                if (HandlePacketCharacter(static_cast<wchar_t>(key->scanCode)))
+                {
+                    return 1;
+                }
+            }
+        }
+        return CallNextHookEx(g_rawKbdHook, code, wParam, lParam);
+    }
+
+    void
+    InstallRawKeyboardHook()
+    {
+        if (g_rawKbdHook)
+        {
+            return;
+        }
+
+        HMODULE hMod = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&RawKeyboardProc), &hMod);
+        g_rawKbdHook = SetWindowsHookExW(WH_KEYBOARD_LL, RawKeyboardProc,
+                                         hMod, 0);
+        BridgeLog(L"TextBridge: raw keyboard hook installed (hook=%p)\n",
+                  (void*)g_rawKbdHook);
+    }
+
     void
     InstallRailHook(DWORD tid)
     {
@@ -3630,6 +3752,7 @@ TextBridge::Start(_In_ IWTSVirtualChannelManager* pChannelMgr)
     }
 
     g_watchdogStop = false;
+    InstallRawKeyboardHook();
     g_windowWatchdog = std::thread(WatchdogLoop);
 
     return S_OK;
