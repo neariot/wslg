@@ -200,6 +200,7 @@ ITfDocumentMgr* g_appDocMgr = nullptr;
     std::wstring g_lastPreedit;
     std::wstring g_baseDoc;
     std::wstring g_lastCommitDoc;
+    std::wstring g_lastSinkDoc;
     std::wstring g_lastLoggedDoc;
     bool g_docValid = false;
     bool g_gtpuProbed = false;
@@ -1403,6 +1404,55 @@ ITfDocumentMgr* g_appDocMgr = nullptr;
             BridgeLog(L"TextBridge: doc text \"%s\" (%u chars)\n",
                       EscapeText(docText, 96).c_str(), (UINT32)docText.size());
         }
+
+        const bool directEdit = !hasComposition && !g_compActive &&
+                                g_lastCompositionText.empty();
+        if (directEdit)
+        {
+            std::wstring inserted;
+            if (changedLen && changedText)
+            {
+                inserted.assign(changedText, changedLen);
+            }
+            else
+            {
+                size_t prefix = 0;
+                while (prefix < g_lastSinkDoc.size() &&
+                       prefix < docText.size() &&
+                       g_lastSinkDoc[prefix] == docText[prefix])
+                {
+                    ++prefix;
+                }
+                size_t oldEnd = g_lastSinkDoc.size();
+                size_t newEnd = docText.size();
+                while (oldEnd > prefix && newEnd > prefix &&
+                       g_lastSinkDoc[oldEnd - 1] == docText[newEnd - 1])
+                {
+                    --oldEnd;
+                    --newEnd;
+                }
+                inserted.assign(docText, prefix, newEnd - prefix);
+            }
+
+            int imeOpen = -1;
+            int imeConv = -1;
+            ReadImeMode(&imeOpen, &imeConv);
+            if (!inserted.empty() && imeOpen == 1 &&
+                (imeConv & IME_CMODE_NATIVE) != 0)
+            {
+                SendUpdateText(inserted);
+                BridgeLog(L"TextBridge: [%s] direct edit #%u \"%s\" "
+                          L"(%u chars, doc %u)\n",
+                          source, ++g_commitSent,
+                          EscapeText(inserted).c_str(),
+                          (UINT32)inserted.size(), (UINT32)docText.size());
+            }
+            g_lastSinkDoc = docText;
+            g_lastCommitDoc = docText;
+            InterlockedExchange(&g_docLen, (LONG)docText.size());
+            return;
+        }
+        g_lastSinkDoc = docText;
 
         if (hasComposition)
         {
@@ -3099,6 +3149,7 @@ ITfDocumentMgr* g_appDocMgr = nullptr;
         g_lastPreedit.clear();
         g_lastCompositionText.clear();
         g_baseDoc.clear();
+        g_lastSinkDoc.clear();
         g_lastLoggedDoc.clear();
         g_compGoneTick = 0;
         g_keyStreak = 0;
